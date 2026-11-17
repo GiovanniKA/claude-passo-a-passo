@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Away, Eco, Entry, Report } from '../types'
+import type { Away, Eco, Entry, Limit, Report, UsedSkill } from '../types'
 import {
   PASSOS,
   dancerSvg,
@@ -24,6 +24,7 @@ const away = atom({ plugin: 'giovanni-kit', key: 'away' } as const, null)
 const log = atom({ plugin: 'giovanni-kit', key: 'log' } as const, [], { shape: 'log-2' })
 const report = atom({ plugin: 'giovanni-kit', key: 'report' } as const, null, { shape: 'report-2' })
 const eco = atom({ plugin: 'giovanni-kit', key: 'eco' } as const, null, { shape: 'eco-3' })
+const usedSkills = atom({ plugin: 'giovanni-kit', key: 'usedSkills' } as const, [], { shape: 'skills-1' })
 const hint = atom({ plugin: 'giovanni-kit', key: 'hint' } as const, null)
 
 // Grupos guardados em ~/.claude/skills-off: palavra-chave no pedido -> skill que prova que o grupo está ligado.
@@ -104,6 +105,12 @@ const GROUP_USE: Record<string, string> = {
   extras: 'Diagnóstico do próprio Claude.',
 }
 const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1)
+const WEEKDAY = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado']
+const resetNote = (l: Limit) => {
+  if (!l.resetsAt) return l.kind === 'five_hour' ? 'Zera a cada 5 horas' : 'Zera toda semana'
+  const d = new Date(l.resetsAt), t = d.toTimeString().slice(0, 5)
+  return l.kind === 'five_hour' ? `Zera às ${t}` : `Zera ${WEEKDAY[d.getDay()]} às ${t}`
+}
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 const bar = (pct: number) => {
   const full = Math.max(0, Math.min(8, Math.round(pct / 12.5)))
@@ -137,19 +144,44 @@ async function disableGroup($: EngineInterface, group: string) {
 
 const flags = { compacting: false }
 
-// Fotografia do uso (contexto, custo, limites 5h e semanal). Na abertura e ao fim de cada rodada.
-async function snapEco($: EngineInterface): Promise<Eco> {
-  const u = await $.session.usage()
-  const snap: Eco = {
-    ctx: u.context.percent ?? null,
-    usd: u.cost?.usd ?? null,
-    limits: SHOWN_LIMITS.flatMap(k => {
-      const l = u.rateLimits.find(x => x.kind === k)
-      return l ? [{ kind: k, percent: l.percentUsed }] : []
-    }),
-  }
+// Uso (contexto, custo, limites 5h e semanal). Cada leitura pode trazer só um dos limites:
+// o que não veio fica com o último valor conhecido (guardado entre conversas), zerado se a janela já virou.
+type Usage = { context: { percent?: number | null }; cost?: { usd?: number } | undefined; rateLimits: readonly { kind: string; percentUsed: number; resetsAt?: string }[] }
+function mergeLimits(prev: Limit[], incoming: Usage['rateLimits'], now: number): Limit[] {
+  return SHOWN_LIMITS.flatMap(k => {
+    const l = incoming.find(x => x.kind === k)
+    if (l) return [{ kind: k, percent: l.percentUsed, ...(l.resetsAt ? { resetsAt: l.resetsAt } : {}) }]
+    const old = prev.find(x => x.kind === k)
+    if (!old) return []
+    return [old.resetsAt && Date.parse(old.resetsAt) <= now ? { kind: k, percent: 0 } : old]
+  })
+}
+async function applyUsage($: EngineInterface, u: Usage): Promise<Eco> {
+  const now = await $.clock.now()
+  const prev = (await read($, eco))?.limits ?? ((await $.store.get('limits').catch(() => undefined)) as Limit[] | undefined) ?? []
+  const snap: Eco = { ctx: u.context.percent ?? null, usd: u.cost?.usd ?? null, limits: mergeLimits(prev, u.rateLimits, now) }
   await update($, eco, () => snap)
+  if (snap.limits.length > 0) await $.store.set('limits', snap.limits).catch(() => null)
   return snap
+}
+const snapEco = async ($: EngineInterface) => applyUsage($, await $.session.usage())
+
+// Skills usadas nesta conversa: quem e quantas vezes. Instaladas vêm de ~/.claude/skills.
+async function noteSkill($: EngineInterface, name: string) {
+  const at = await $.clock.now()
+  await update($, usedSkills, list => {
+    const old = list.find(x => x.name === name)
+    if (old && at - old.at < 5000) return list
+    return old ? list.map(x => (x.name === name ? { name, at, count: x.count + 1 } : x)) : [...list, { name, at, count: 1 }]
+  })
+}
+let installedSkills: string[] = []
+async function refreshInstalled($: EngineInterface) {
+  const home = await $.env.get('HOME')
+  if (!home) return
+  const run = await $.process.run(['bash', '-c', 'ls -1 "$1/.claude/skills" 2>/dev/null', 'skills', home], { timeoutMs: 10000 })
+  installedSkills = run.stdout.split('\n').map(x => x.trim()).filter(Boolean).sort()
+  $.ui.invalidate('ui.render')
 }
 
 // Roda /compact fora do desenho (o botão não pode esperar o comando).
@@ -198,6 +230,7 @@ export const register: Register = on => {
   let expanded = false
   const openGroups = new Set<string>()
   let groupsLoaded = false
+  let skillTab: 'uso' | 'livres' | 'guardadas' = 'uso'
 
   on('session.start', async ($, e, next) => {
     await progressSessionStart($)
@@ -226,6 +259,18 @@ export const register: Register = on => {
     const r = await next(e)
     if ((await read($, away)) === null) return r
     return { sections: [...r.sections, { id: 'giovanni-kit:fora', text: AWAY_RULES, scope: 'session' as const }] }
+  })
+
+  // Limites e contexto empurrados pelo app sempre que mudam.
+  on('session.measure', async ($, e, next) => {
+    await applyUsage($, e).catch(() => null)
+    return next(e)
+  })
+
+  // Skill usada (pelo Claude ou por você com /nome).
+  on('skill.prompt', async ($, e, next) => {
+    await noteSkill($, e.skill).catch(() => null)
+    return next(e)
   })
 
   // /fora [nota]
@@ -276,6 +321,8 @@ export const register: Register = on => {
       if (TEST_CMD.test(input.command)) tested = true
       if (PRACTICAL_CMD.test(input.command)) practical = true
       await addLog($, 'bash', (input.command.split('\n')[0] ?? '').slice(0, 100))
+    } else if (tool === 'Skill' && typeof (e as { skill?: unknown }).skill === 'string') {
+      await noteSkill($, (e as unknown as { skill: string }).skill)
     } else if (PRACTICAL_TOOL.test(tool)) {
       practical = true
     }
@@ -351,11 +398,14 @@ export const register: Register = on => {
         )}
         {s !== null && (
           <Box flexDirection="row" alignItems="center" columnGap={3} paddingX={1}>
-            {s.limits.map(l => (
-              <Text color={usageColor(l.percent)}>
-                {LIMIT_NAME[l.kind] ?? l.kind} {Math.round(l.percent)}%
-              </Text>
-            ))}
+            {SHOWN_LIMITS.map(k => {
+              const l = s.limits.find(x => x.kind === k)
+              return l ? (
+                <Text color={usageColor(l.percent)}>{LIMIT_NAME[k]} {Math.round(l.percent)}%</Text>
+              ) : (
+                <Text dimColor>{LIMIT_NAME[k]} --</Text>
+              )
+            })}
             {ctx !== null && ctx >= 70 && <Text color={usageColor(ctx)}>Contexto {ctx}% cheio</Text>}
             {canCompact && isTight && <Button key="compact" label="Compactar agora" variant="secondary" onPress={() => compact($)} />}
             {noPlan && <Button key="hub" label={isOpen.value ? 'Fechar painel' : 'Abrir painel'} variant="secondary" onPress={() => togglePane($, isOpen)} />}
@@ -383,6 +433,7 @@ export const register: Register = on => {
     if (showAll && !groupsLoaded) {
       groupsLoaded = true
       void refreshGroups($)
+      void refreshInstalled($)
     }
     const [a, s, entries] = [await read($, away), await read($, eco), await read($, log)]
     // Paleta única: laranja do Claude nos títulos, verde/amarelo/vermelho do mesmo degradê para estado, cinza para explicação.
@@ -412,6 +463,9 @@ export const register: Register = on => {
       </Box>
     )
     const ctx = s?.ctx == null ? null : Math.round(s.ctx)
+    const used = await read($, usedSkills)
+    const usedBase = new Set(used.map(u => u.name.split(':').pop()))
+    const unused = installedSkills.filter(n => !usedBase.has(n))
 
     return (
       <Box flexDirection="column" paddingX={2} paddingY={1}>
@@ -450,7 +504,7 @@ export const register: Register = on => {
               {s === null && <Text dimColor>Os números aparecem depois da primeira resposta.</Text>}
               {ctx !== null && <Meter label="Contexto" pct={ctx} note="Memória da conversa" />}
               {(s?.limits ?? []).map(l => (
-                <Meter label={LIMIT_NAME[l.kind] ?? l.kind} pct={l.percent} note={l.kind === 'five_hour' ? 'Zera a cada 5 horas' : 'Zera toda semana'} />
+                <Meter label={LIMIT_NAME[l.kind] ?? l.kind} pct={l.percent} note={resetNote(l)} />
               ))}
               {s?.usd != null && <Text dimColor>Custo desta conversa: {fmtUsd(s.usd)}</Text>}
               {ctx !== null && !isBusy() && !flags.compacting && (
@@ -461,7 +515,25 @@ export const register: Register = on => {
               )}
             </Card>
 
-            <Card title="Skills guardadas" hint="Grupos de nicho ficam desligados para não pesar em toda conversa. Ligue quando precisar; vale a partir da próxima conversa.">
+            <Card title="Skills" hint="Quais skills já foram usadas nesta conversa, quais estão instaladas e ainda não foram usadas, e os grupos guardados.">
+              <Box flexDirection="row" columnGap={1}>
+                {([['uso', `Em uso (${used.length})`], ['livres', `Não usadas (${unused.length})`], ['guardadas', `Guardadas (${groupsCache.length})`]] as const).map(([id, label]) => (
+                  <Button key={`tab-${id}`} label={label} variant={skillTab === id ? 'primary' : 'secondary'} onPress={() => { skillTab = id; $.ui.invalidate('ui.render') }} />
+                ))}
+              </Box>
+              {skillTab === 'uso' && used.length === 0 && <Text dimColor>Nenhuma skill usada nesta conversa ainda.</Text>}
+              {skillTab === 'uso' && [...used].sort((x, y) => y.at - x.at).map(u => (
+                <Box flexDirection="row" columnGap={2}>
+                  <Text color={GOOD}>●</Text>
+                  <Box width={28}><Text bold wrap="truncate-end">{u.name}</Text></Box>
+                  <Text dimColor>{u.count === 1 ? 'Usada 1 vez' : `Usada ${u.count} vezes`}, última às {fmtTime(u.at)}</Text>
+                </Box>
+              ))}
+              {skillTab === 'livres' && installedSkills.length === 0 && <Text dimColor>Carregando...</Text>}
+              {skillTab === 'livres' && unused.length > 0 && <Text dimColor>{unused.join('  ·  ')}</Text>}
+              {skillTab === 'guardadas' && (
+                <Box flexDirection="column" rowGap={1}>
+                  <Text dimColor size="footnote">Grupos de nicho ficam desligados para não pesar em toda conversa. Ligue quando precisar; vale a partir da próxima conversa.</Text>
               {groupsCache.length === 0 && <Text dimColor>Carregando...</Text>}
               {groupsCache.map(g => (
                 <Box flexDirection="column" rowGap={1}>
@@ -499,6 +571,8 @@ export const register: Register = on => {
                   )}
                 </Box>
               ))}
+                </Box>
+              )}
             </Card>
 
             <Card title="Modo ausente" hint="Digite /fora antes de sair: o Claude trabalha sozinho e guarda as decisões que só você pode tomar. Digite /voltei ao chegar para ver o relatório.">

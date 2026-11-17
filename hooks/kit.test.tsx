@@ -125,3 +125,30 @@ test('faixa: dica de skill guardada e economia da sessão', async ($, on) => {
     await pane.unmount()
   }
 })
+
+test('limites: leitura com um só limite mantém o outro; skills usadas vão para a aba Em uso', async ($, on) => {
+  engine(on)
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, percent: 10 }, rateLimits: [] } }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('store.set', () => ({ value: undefined }) as never)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: 'ponytail\nbrainstorming\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.session.measure({ context: { window: 200000, percent: 10 }, rateLimits: [{ kind: 'five_hour', percentUsed: 40 }, { kind: 'seven_day', percentUsed: 12 }], changed: ['rateLimits'] } as never)
+  await $.session.measure({ context: { window: 200000, percent: 11 }, rateLimits: [{ kind: 'five_hour', percentUsed: 55 }], changed: ['rateLimits'] } as never)
+  await $.tool.call({ tool: 'Skill', skill: 'ponytail:ponytail' } as never)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Limite 5h/ }))?.text).toBe('Limite 5h 55%')
+  expect((await ui.find({ type: 'Text', text: /Semanal/ }))?.text).toBe('Semanal 12%')
+  await ui.unmount()
+
+  const props = { title: 'Passo a passo', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } as const
+  let pane = await $.ui.mount({ plugin: 'giovanni-kit', component: 'Pane', requestId: 'giovanni-kit-passos', surface: 'desktop', props })
+  await pane.press({ key: 'expandir' })
+  expect((await pane.find({ type: 'Text', text: /^ponytail:ponytail$/ }))?.text).toBe('ponytail:ponytail')
+  await pane.unmount()
+  pane = await $.ui.mount({ plugin: 'giovanni-kit', component: 'Pane', requestId: 'giovanni-kit-passos', surface: 'desktop', props })
+  await pane.press({ key: 'tab-livres' })
+  expect((await pane.find({ type: 'Text', text: /brainstorming/ }))?.text).toBe('brainstorming')
+  await pane.unmount()
+})

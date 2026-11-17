@@ -1,6 +1,6 @@
 {
   "name": "giovanni-kit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Kit pessoal: passo a passo com progresso e tempo estimado, modo ausente (/fora, /voltei), economia, checklist de pronto e skills guardadas.",
   "types": "./types/index.d.ts",
   "author": {
