@@ -1,0 +1,5 @@
+{
+  "name": "giovanni-mods",
+  "owner": { "name": "GiovanniKA" },
+  "plugins": [{ "name": "giovanni-kit", "source": "./" }]
+}
