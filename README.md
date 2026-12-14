@@ -17,13 +17,13 @@ Mod pessoal para o Claude Code, feito sob medida para o meu jeito de trabalhar.
 Num terminal com o Claude Code:
 
 ```bash
-claude plugin install giovanni-kit --marketplace GiovanniKA/giovanni-kit
+claude plugin install giovanni-kit --marketplace GiovanniKA/claude-passo-a-passo
 ```
-
-O repositório é privado: só instala quem tem acesso a ele no GitHub.
 
 ## Testes
 
 ```bash
 claude plugin test .
 ```
+
+Feito com o [Claude Code](https://claude.com/claude-code): as decisões de produto e as regras são minhas, e o código foi escrito com a IA.
