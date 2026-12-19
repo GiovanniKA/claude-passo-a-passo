@@ -26,4 +26,8 @@ claude plugin install giovanni-kit --marketplace GiovanniKA/claude-passo-a-passo
 claude plugin test .
 ```
 
+## Licença
+
+MIT, veja [LICENSE](LICENSE).
+
 Feito com o [Claude Code](https://claude.com/claude-code): as decisões de produto e as regras são minhas, e o código foi escrito com a IA.
