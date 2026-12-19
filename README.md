@@ -1,6 +1,6 @@
-# giovanni-kit
+# claude-passo-a-passo
 
-Mod pessoal para o Claude Code, feito sob medida para o meu jeito de trabalhar.
+Mod pessoal para o Claude Code (o plugin se chama `giovanni-kit`), feito sob medida para o meu jeito de trabalhar.
 
 ## O que faz
 
